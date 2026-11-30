@@ -9,10 +9,18 @@ android {
         applicationId 'com.adelcam.app'
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName '0.3.0'
+        versionCode 5
+        versionName '0.3.1'
     }
-    buildTypes { release { minifyEnabled false; signingConfig signingConfigs.debug } }
+    signingConfigs {
+        release {
+            storeFile file(System.getenv('ADEL_KEYSTORE') ?: '../release.jks')
+            storePassword System.getenv('ADEL_KS_PW') ?: ''
+            keyAlias 'adelcam'
+            keyPassword System.getenv('ADEL_KS_PW') ?: ''
+        }
+    }
+    buildTypes { release { minifyEnabled false; signingConfig signingConfigs.release } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 

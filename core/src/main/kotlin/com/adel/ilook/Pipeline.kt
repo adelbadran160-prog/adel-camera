@@ -503,3 +503,45 @@ object Fast {
         return Look.finishFast(full, boost)
     }
 }
+
+
+/** Portrait: soft background blur using a person mask (any resolution), edges snapped to the photo with a guided filter. */
+object Portrait {
+    /** mask values 0..1 (1 = person), size mw x mh, same framing as img. Returns coverage of the final mask (0..1). */
+    fun apply(img: Img, mask: FloatArray, mw: Int, mh: Int): Float {
+        val w = img.w; val h = img.h
+        val hw = w / 2; val hh = h / 2
+        // refine mask at half res
+        val m0 = Ops.up(mask, mw, mh, hw, hh)
+        for (i in m0.indices) { val t = ((m0[i] - 0.25f) / 0.5f).coerceIn(0f, 1f); m0[i] = t * t * (3 - 2 * t) }
+        val guide = FloatArray(hw * hh) { i ->
+            val x = (i % hw) * 2; val y = (i / hw) * 2; val j = y * w + x
+            0.25f * (lum(img, j) + lum(img, j + 1) + lum(img, j + w) + lum(img, j + w + 1))
+        }
+        val mr = Fast.guided(guide, m0, hw, hh, max(4, max(hw, hh) / 220), 0.0006f)
+        for (i in mr.indices) mr[i] = mr[i].coerceIn(0f, 1f)
+        var cov = 0.0; for (v in mr) cov += v; cov /= mr.size
+        // background-only blur at quarter res (normalised, so subject colours never bleed into the blur)
+        val qw = w / 4; val qh = h / 4
+        val sigma = max(w, h) / 90f / 4f
+        val mq = Ops.up(mr, hw, hh, qw, qh)
+        val wq = FloatArray(qw * qh) { 1f - mq[it] }
+        val den = Ops.gauss(wq, qw, qh, sigma)
+        val blurred = Array(3) { ch ->
+            val src = img.c[ch]
+            val q = FloatArray(qw * qh) { i -> val x = (i % qw) * 4; val y = (i / qw) * 4; val j = (y + 2).coerceAtMost(h - 1) * w + (x + 2).coerceAtMost(w - 1); src[j] * wq[i] }
+            val num = Ops.gauss(q, qw, qh, sigma)
+            val b = FloatArray(qw * qh) { num[it] / den[it].coerceAtLeast(1e-3f) }
+            Ops.up(b, qw, qh, w, h)
+        }
+        val mf = Ops.up(mr, hw, hh, w, h)
+        Ops.par(h) { y ->
+            for (i in y * w until (y + 1) * w) {
+                val a = mf[i].coerceIn(0f, 1f)
+                if (a < 0.999f) for (ch in 0 until 3) img.c[ch][i] = (img.c[ch][i] * a + blurred[ch][i] * (1 - a)).coerceIn(0f, 1f)
+            }
+        }
+        return cov.toFloat()
+    }
+    private fun lum(im: Img, j: Int): Float { val k = j.coerceAtMost(im.w * im.h - 1); return 0.299f * im.c[0][k] + 0.587f * im.c[1][k] + 0.114f * im.c[2][k] }
+}

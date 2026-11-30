@@ -134,4 +134,16 @@ class PipelineTest {
         val s = runFast(b, l, listOf(l), false)
         println("12MP FAST path on $cores core(s) (JIT warm): 3-frame ${a} ms, single-frame ${s} ms, proxy ${l.w}x${l.h}")
     }
+
+    @Test fun portraitBlurWithFakeMask() {
+        // The real person mask comes from ML Kit on the phone; here a rough low-res ellipse stands in to test the blur, edge snapping and speed.
+        val b = load("face", 2000)
+        val mw = 256; val mh = 256 * b.h / b.w
+        val mask = FloatArray(mw * mh) { i -> val x = (i % mw) / mw.toFloat() - 0.62f; val y = (i / mw) / mh.toFloat() - 0.55f; if ((x * x) / 0.05f + (y * y) / 0.2f < 1f) 1f else 0f }
+        val t0 = System.currentTimeMillis()
+        val o = Img(b.w, b.h, Array(3) { b.c[it].copyOf() })
+        val cov = Portrait.apply(o, mask, mw, mh)
+        println("portrait ${b.w}x${b.h} ${System.currentTimeMillis() - t0} ms coverage=$cov")
+        noNan(o); save(b, "portrait_0_before"); save(o, "portrait_1_after")
+    }
 }

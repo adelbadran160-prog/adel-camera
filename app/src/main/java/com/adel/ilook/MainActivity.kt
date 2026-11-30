@@ -17,6 +17,11 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import android.provider.Settings
+import android.util.Size as USize
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -76,19 +81,64 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var mode = Mode.ILOOK
     private var busy = false
+    @Volatile private var lastUri: Uri? = null
     private val available = linkedSetOf(Mode.ILOOK, Mode.QUICK)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
-        else ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 10)
+        else ActivityCompat.requestPermissions(this, permsNeeded(), 10)
+        worker2.execute { loadLast() }
+    }
+
+    private fun permsNeeded(): Array<String> =
+        if (Build.VERSION.SDK_INT <= 28) arrayOf(Manifest.permission.CAMERA, Manifest.permission.WRITE_EXTERNAL_STORAGE) else arrayOf(Manifest.permission.CAMERA)
+
+    override fun onResume() {
+        super.onResume()
+        if (provider == null && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) { say(null); startCamera() }
+    }
+
+    /** Show the newest photo this app saved (own files need no storage permission). */
+    private fun loadLast() {
+        try {
+            val proj = arrayOf(MediaStore.Images.Media._ID)
+            val sel: String?; val args: Array<String>?
+            if (Build.VERSION.SDK_INT >= 29) { sel = MediaStore.Images.Media.RELATIVE_PATH + " LIKE ?"; args = arrayOf("Pictures/Adel%") } else { sel = null; args = null }
+            contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, sel, args, MediaStore.Images.Media.DATE_ADDED + " DESC")?.use { c ->
+                if (c.moveToFirst()) {
+                    val uri = android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0))
+                    val bm = if (Build.VERSION.SDK_INT >= 29) contentResolver.loadThumbnail(uri, USize(200, 200), null) else null
+                    if (lastUri == null) { lastUri = uri; if (bm != null) ui.post { thumb.setImageBitmap(bm); thumb.visibility = View.VISIBLE } }
+                }
+            }
+        } catch (e: Throwable) { /* no thumbnail on start, not critical */ }
+    }
+
+    /** Open the last saved photo in the viewer: content URI + read grant, then the gallery app, then a chooser. */
+    private fun openLast() {
+        val u = lastUri ?: run { say("لسه مفيش صورة اتحفظت"); ui.postDelayed({ say(null) }, 1800); return }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(u, "image/jpeg").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        } catch (e: Throwable) { }
+        try {
+            startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        } catch (e: Throwable) { }
+        try {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW).setDataAndType(u, "image/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "افتح الصورة بـ"))
+        } catch (e: Throwable) { say("ما لقيتش تطبيق يفتح الصور. الصور في Pictures/Adel") }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startCamera()
-        else say("محتاج إذن الكاميرا عشان التطبيق يشتغل")
+        else {
+            say("محتاج إذن الكاميرا. اضغط هنا وفعّله من الإعدادات")
+            ui.post { status.setOnClickListener { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))) } }
+        }
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
@@ -124,6 +174,7 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(10).toFloat(); setStroke(dp(2), Color.WHITE) }
             clipToOutline = true
         }
+        thumb.setOnClickListener { openLast() }
         root.addView(thumb, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.BOTTOM or Gravity.START).apply { leftMargin = dp(24); bottomMargin = dp(40) })
         val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -311,23 +362,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updatePending() { if (pending > 0) say("بعالج $pending صورة…") else { say("اتحفظت في المعرض: Pictures/Adel"); ui.postDelayed({ if (pending == 0) say(null) }, 2000) } }
+    private fun updatePending() { if (pending > 0) say("بعالج $pending صورة…") else { say("اتحفظت. اضغط على الصورة الصغيرة عشان تفتحها"); ui.postDelayed({ if (pending == 0) say(null) }, 3500) } }
 
     private fun newUri(tag: String): android.net.Uri? {
         val v = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "${tag}_${System.currentTimeMillis()}.jpg"); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Adel")
+            if (Build.VERSION.SDK_INT >= 29) { put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Adel"); put(MediaStore.Images.Media.IS_PENDING, 1) }
         }
         return contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
+    }
+    private fun publish(uri: Uri) {
+        if (Build.VERSION.SDK_INT >= 29) contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        lastUri = uri
     }
     private fun saveBitmap(bmp: Bitmap, tag: String) {
         val uri = newUri(tag) ?: run { say("ما قدرتش أحفظ الصورة"); return }
         contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        publish(uri)
     }
     private fun saveJpeg(bytes: ByteArray, tag: String) {
         val uri = newUri(tag) ?: run { say("ما قدرتش أحفظ الصورة"); return }
         contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-        say("اتحفظت في المعرض: Pictures/Adel")
+        publish(uri)
+        try { val o = BitmapFactory.Options().apply { inSampleSize = 16 }; val bm = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o); if (bm != null) ui.post { thumb.setImageBitmap(bm); thumb.visibility = View.VISIBLE; thumb.alpha = 1f } } catch (e: Throwable) { }
+        say("اتحفظت في المعرض: Pictures/Adel، اضغط على الصورة الصغيرة عشان تفتحها")
     }
 
     private fun finish0() { ui.post { busy = false; shutter.alpha = 1f } }
