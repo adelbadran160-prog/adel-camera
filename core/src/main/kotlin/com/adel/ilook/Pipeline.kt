@@ -337,7 +337,7 @@ object Look {
         var L = FloatArray(n) { 0.2126f * lin[0][it] + 0.7152f * lin[1][it] + 0.0722f * lin[2][it] }
         // auto exposure toward median 0.40 (sRGB), capped
         val med = Ops.percentile(FloatArray(n) { Ops.l2s(L[it]) }, 0.5f).coerceAtLeast(0.02f)
-        val ev = (log2(Ops.s2l(0.40f) / Ops.s2l(med))).coerceIn(0f, 0.35f) * 0.5f * k
+        val ev = (log2(Ops.s2l(0.40f) / Ops.s2l(med))).coerceIn(0f, 0.25f) * 0.45f * k
         val g0 = 2f.pow(ev)
         for (ch in 0 until 3) for (i in 0 until n) lin[ch][i] *= g0
         L = FloatArray(n) { 0.2126f * lin[0][it] + 0.7152f * lin[1][it] + 0.0722f * lin[2][it] }
@@ -349,7 +349,7 @@ object Look {
         for (i in 0 until n) {
             val sh = ((mid - base[i]) / (mid - lo + 1e-4f)).coerceIn(0f, 1f)
             val hl = ((base[i] - mid) / (hi - mid + 1e-4f)).coerceIn(0f, 1f)
-            val nb = base[i] + 0.40f * k * sh.pow(1.8f) - 0.03f * k * hl
+            val nb = base[i] + 0.26f * k * sh.pow(1.8f) - 0.05f * k * hl
             val detail = logL[i] - base[i]
             val nL = 2f.pow(nb + detail * (1f + 0.10f * k))
             val gain = (nL / (L[i] + 1e-4f)).coerceIn(0.6f, 3.5f)
@@ -391,7 +391,7 @@ object Look {
             val inY = FloatArray(n) { 0.299f * src.c[0][it] + 0.587f * src.c[1][it] + 0.114f * src.c[2][it] }
             val outY = FloatArray(n) { 0.299f * s[0][it] + 0.587f * s[1][it] + 0.114f * s[2][it] }
             val target = bpRef ?: Ops.percentile(inY, 0.01f)
-            val bp = (Ops.percentile(outY, 0.01f) - target).coerceIn(0f, 0.15f)
+            val bp = (Ops.percentile(outY, 0.01f) - target).coerceIn(0f, 0.10f)
             if (bp > 0.002f) for (ch in 0 until 3) for (i in 0 until n) s[ch][i] = ((s[ch][i] - bp) / (1f - bp)).coerceIn(0f, 1f)
         }
         return Img(w, h, s)
@@ -425,7 +425,7 @@ object Look {
         Ops.par(h) { y ->
             for (i in y * w until (y + 1) * w) {
                 val d = Y[i] - fine[i]
-                val dark = ((1 - Y[i] / 70f).coerceIn(0f, 1f) * (0.5f + 0.4f * (boost?.get(i) ?: 0f))).coerceAtMost(0.9f)
+                val dark = ((1 - Y[i] / 70f).coerceIn(0f, 1f) * (0.5f + 0.4f * (boost?.get(i) ?: 0f))).coerceAtMost(0.75f)
                 val m = (abs(d) / (6f + 10f * dark)).coerceIn(0f, 1f)   // noisy dark areas: sharpen less
                 var v = fine[i] * dark + Y[i] * (1 - dark) + 0.62f * d * m * (1 - dark)      // denoise dark areas, sharpen edges
                 if (v > 225f) v = 225f + 28f * Math.tanh(((v - 225f) / 28f).toDouble()).toFloat()
@@ -493,7 +493,8 @@ object Fast {
             rlG = Ops.up(g, mw, mh, w, h)
         }
         for (ch in 0 until 3) {
-            val chromaRatio = FloatArray(lw * lh) { ratio[ch][it] / rl[it].coerceAtLeast(1e-3f) }
+            // clamp the per-channel colour shift so ratio noise cannot paint a colour veil (the cyan-tint source) over the full-res frame
+            val chromaRatio = FloatArray(lw * lh) { (ratio[ch][it] / rl[it].coerceAtLeast(1e-3f)).coerceIn(0.94f, 1.06f) }
             val cu = Ops.up(chromaRatio, lw, lh, w, h)
             val dst = full.c[ch]
             Ops.par(h) { y -> for (i in y * w until (y + 1) * w) dst[i] = ((dst[i] + 0.02f) * rlG[i] * cu[i] - 0.02f).coerceIn(0f, 1f) }
@@ -509,7 +510,7 @@ object Fast {
         Ops.par(h) { y ->
             for (i in y * w until (y + 1) * w) {
                 val Yn = 0.299f * full.c[0][i] + 0.587f * full.c[1][i] + 0.114f * full.c[2][i]
-                val wgt = ((1 - Yn / 0.55f).coerceIn(0f, 1f) * (0.35f + 0.65f * boost[i])).coerceIn(0f, 0.9f)
+                val wgt = ((1 - Yn / 0.55f).coerceIn(0f, 1f) * (0.35f + 0.65f * boost[i])).coerceIn(0f, 0.7f)
                 for (ch in 0 until 3) {
                     val cNow = full.c[ch][i] - Yn
                     full.c[ch][i] = (Yn + cNow * (1 - wgt) + csUp[ch][i] * wgt).coerceIn(0f, 1f)

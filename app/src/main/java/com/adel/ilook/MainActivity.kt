@@ -1,14 +1,22 @@
 package com.adel.ilook
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -19,23 +27,19 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import com.google.android.gms.tasks.Tasks
-import android.content.ActivityNotFoundException
 import android.net.Uri
 import android.provider.Settings
 import android.util.Size as USize
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CaptureRequest
-import android.util.Size
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
+import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -43,7 +47,6 @@ import android.widget.ImageView
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.MeteringPointFactory
 import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -60,7 +63,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -68,7 +70,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     enum class Mode(val label: String) {
-        QUICK("سريع"), ILOOK("جودة عالية"), PORTRAIT("بورتريه"), OPPO_HDR("HDR"), OPPO_NIGHT("ليل")
+        QUICK("سريع"), PORTRAIT("بورتريه"), OPPO_HDR("HDR"), OPPO_NIGHT("ليل")
     }
 
     private lateinit var previewView: PreviewView
@@ -84,11 +86,12 @@ class MainActivity : AppCompatActivity() {
     private var extensions: ExtensionsManager? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
-    private var mode = Mode.ILOOK
+    private var mode = Mode.QUICK
     private var busy = false
+    private var diagBox: FrameLayout? = null
     @Volatile private var lastUri: Uri? = null
     @Volatile private var note: String? = null
-    private val available = linkedSetOf(Mode.QUICK, Mode.ILOOK, Mode.PORTRAIT)
+    private val available = linkedSetOf(Mode.QUICK, Mode.PORTRAIT)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -158,6 +161,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0xAA000000.toInt()); visibility = View.GONE
         }
         root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        val diag = TextView(this).apply {
+            text = "فحص"; textSize = 12f; setTextColor(0xCCFFFFFF.toInt()); gravity = Gravity.CENTER
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(14).toFloat(); setColor(0x55000000) }
+            setOnClickListener { showDiag() }
+        }
+        root.addView(diag, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { topMargin = dp(10); rightMargin = dp(10) })
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(14), 0, dp(26)); setBackgroundColor(0xE6000000.toInt()) }
         val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0) }
         for (m in Mode.values()) {
@@ -247,7 +257,6 @@ class MainActivity : AppCompatActivity() {
         val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val b = ImageCapture.Builder()
             .setCaptureMode(if (mode == Mode.OPPO_NIGHT) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setJpegQuality(97)
             .setResolutionSelector(ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                 .setResolutionStrategy(ResolutionStrategy(Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
@@ -260,7 +269,7 @@ class MainActivity : AppCompatActivity() {
             imageCapture = capture
         } catch (e: Exception) {
             say("ما قدرتش أفتح الوضع ده: ${e.javaClass.simpleName}")
-            available.remove(mode); mode = Mode.ILOOK; refreshModeStyle(); bind()
+            available.remove(mode); mode = Mode.QUICK; refreshModeStyle(); bind()
         }
     }
 
@@ -286,12 +295,6 @@ class MainActivity : AppCompatActivity() {
             if (has(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY))
                 x.setCaptureRequestOption(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
         } catch (e: Throwable) { /* keep CameraX defaults */ }
-    }
-
-    private fun setEv(index: Int, done: () -> Unit) {
-        val cam = camera ?: return done()
-        val fut = cam.cameraControl.setExposureCompensationIndex(index)
-        fut.addListener({ ui.postDelayed(done, 320) }, ContextCompat.getMainExecutor(this))
     }
 
     class Shot(val bytes: ByteArray, val rot: Int)
@@ -326,47 +329,28 @@ class MainActivity : AppCompatActivity() {
         if (busy || imageCapture == null) return
         busy = true; shutter.alpha = 0.4f
         when (mode) {
-            Mode.PORTRAIT -> { say("بصوّر بورتريه… ثبّت التليفون"); takeOne { s -> finish0(); enqueue(listOf(s), false, true) } }
-            Mode.QUICK -> { say("بصوّر…"); takeOne { s -> finish0(); enqueue(listOf(s), false) } }
+            Mode.PORTRAIT -> { say("بصوّر بورتريه… ثبّت التليفون"); takeOne { s -> finish0(); enqueue(s, true) } }
+            Mode.QUICK -> { say("بصوّر…"); takeOne { s -> finish0(); enqueue(s, false) } }
             Mode.OPPO_HDR, Mode.OPPO_NIGHT -> {
                 say(if (mode == Mode.OPPO_NIGHT) "ثبّت التليفون… وضع الليل" else "بصوّر HDR…")
                 takeOne { s -> finish0(); if (s == null) say("التصوير فشل، جرّب تاني") else worker.execute { saveJpeg(s.bytes, "OPPO"); say(null) } }
             }
-            Mode.ILOOK -> bracket()
         }
-    }
-
-    private fun bracket() {
-        val cam = camera ?: return finish0()
-        val st = cam.cameraInfo.exposureState
-        if (!st.isExposureCompensationSupported) { say("الجهاز مش بيدعم تغيير التعريض، هصوّر لقطة واحدة"); takeOne { s -> finish0(); enqueue(listOf(s), false) }; return }
-        val step = st.exposureCompensationStep.toFloat().let { if (it <= 0f) 1f else it }
-        val rng = st.exposureCompensationRange
-        val idx = floatArrayOf(0f, -2f, 2f).map { (it / step).roundToInt().coerceIn(rng.lower, rng.upper) }
-        val shots = arrayOfNulls<Shot>(3)
-        fun next(i: Int) {
-            if (i == 3) { setEv(0) {}; finish0(); say(null); enqueue(shots.toList(), true); return }
-            say("لقطة ${i + 1} من 3 — ثبّت التليفون")
-            setEv(idx[i]) { takeOne { s -> shots[i] = s; ui.post { next(i + 1) } } }
-        }
-        next(0)
     }
 
     /** Capture is done; processing and saving run in the background so the user can shoot again. */
-    private fun enqueue(shots: List<Shot?>, fuse: Boolean, portrait: Boolean = false) {
-        val ref = shots.firstOrNull()
+    private fun enqueue(ref: Shot?, portrait: Boolean) {
         if (ref == null) { say("التصوير فشل، جرّب تاني"); return }
         pending++; ui.post { updatePending() }
         worker.execute {
             try {
-                // show the shot instantly (small decode of the reference frame), refine later
+                // show the shot instantly (small decode of the frame), refine later
                 val quick = decode(ref, 400)
                 ui.post { thumb.setImageBitmap(quick); thumb.visibility = View.VISIBLE; thumb.alpha = 0.6f }
-                val allOk = shots.all { it != null }
                 val smp = run { val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }; BitmapFactory.decodeByteArray(ref.bytes, 0, ref.bytes.size, o); var k = 1; while (max(o.outWidth, o.outHeight) / k > PROXY) k *= 2; k }
-                val lows = if (fuse && allOk) shots.map { toImg(decode(it!!, 0, smp)) } else listOf(toImg(decode(ref, 0, smp)))
+                val low = toImg(decode(ref, 0, smp))
                 val full = toImg(decode(ref, LONG_SIDE))
-                val out = Fast.process(full, lows, 0, fuse && allOk && lows.size == 3 && lows.all { it.w == lows[0].w && it.h == lows[0].h })
+                val out = Fast.process(full, listOf(low), 0, false)
                 if (portrait) {
                     try {
                         val sb = decode(ref, 640)
@@ -390,6 +374,146 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePending() { if (pending > 0) say("بعالج $pending صورة…") else { say(note ?: "اتحفظت. اضغط على الصورة الصغيرة عشان تفتحها"); note = null; ui.postDelayed({ if (pending == 0) say(null) }, 4000) } }
+
+    // ---------- device diagnostics ----------
+
+    private fun hwLevelName(v: Int?) = when (v) {
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY (قديم)"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED (محدود)"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL (كامل)"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3 (أعلى مستوى)"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL (خارجي)"
+        else -> "غير معروف"
+    }
+
+    private fun capName(v: Int) = when (v) {
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW -> "RAW"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR -> "تحكم يدوي بالحساس"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING -> "معالجة يدوية"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE -> "تصوير متتالي"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_PRIVATE_REPROCESSING -> "إعادة معالجة PRIVATE"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING -> "إعادة معالجة YUV"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_READ_SENSOR_SETTINGS -> "قراءة إعدادات الحساس"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA -> "كاميرات متعددة منطقية"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR -> "حساس فائق الدقة"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO -> "فيديو سريع"
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MOTION_TRACKING -> "تتبع حركة"
+        else -> "قدرة $v"
+    }
+
+    private fun extAvail(ext: ExtensionsManager?, m: Int): String {
+        if (ext == null) return "غير جاهز بعد"
+        return try { if (ext.isExtensionAvailable(CameraSelector.DEFAULT_BACK_CAMERA, m)) "متاحة" else "غير متاحة" } catch (e: Throwable) { "تعذّر الفحص" }
+    }
+
+    private fun probeCameraUnit(): String {
+        val found = ArrayList<String>()
+        for (cls in listOf(
+            "com.oplus.cameraunit.CameraUnitManager",
+            "com.oplus.cameraunit.CameraUnitClient",
+            "com.oppo.cameraunit.CameraUnitManager",
+            "com.coloros.cameraunit.CameraUnitManager"
+        )) try { Class.forName(cls); found.add(cls.substringAfterLast('.')) } catch (e: Throwable) { }
+        for (feat in listOf("oppo.cameraunit", "com.oplus.cameraunit", "oplus.camera.unit"))
+            try { if (packageManager.hasSystemFeature(feat)) found.add("feature:$feat") } catch (e: Throwable) { }
+        return if (found.isEmpty()) "لم يُعثر عليه بهذا الفحص (غير مؤكد: الفحص يجرّب أسماء معروفة فقط)"
+        else "موجود مؤشرات: " + found.joinToString("، ")
+    }
+
+    private fun buildDiagReport(): String {
+        val sb = StringBuilder()
+        sb.appendLine("تقرير فحص الكاميرا — تطبيق عادل 0.5.0")
+        sb.appendLine("الجهاز: ${Build.MANUFACTURER} ${Build.MODEL} — أندرويد ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        sb.appendLine("إصدار CameraX في التطبيق: ${BuildConfig.CAMERAX_VERSION}")
+        sb.appendLine("")
+        sb.appendLine("— إضافات الكاميرا (معالجة الشركة من داخل التطبيق) —")
+        val ext = extensions
+        sb.appendLine("HDR: " + extAvail(ext, ExtensionMode.HDR))
+        sb.appendLine("ليلي: " + extAvail(ext, ExtensionMode.NIGHT))
+        sb.appendLine("بوكيه: " + extAvail(ext, ExtensionMode.BOKEH))
+        sb.appendLine("تجميل الوجه: " + extAvail(ext, ExtensionMode.FACE_RETOUCH))
+        sb.appendLine("تلقائي: " + extAvail(ext, ExtensionMode.AUTO))
+        sb.appendLine("")
+        sb.appendLine("— الكاميرات التي يعرضها النظام —")
+        try {
+            val mgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            for (id in mgr.cameraIdList) {
+                val c = mgr.getCameraCharacteristics(id)
+                val facing = when (c.get(CameraCharacteristics.LENS_FACING)) {
+                    CameraCharacteristics.LENS_FACING_BACK -> "خلفية"
+                    CameraCharacteristics.LENS_FACING_FRONT -> "أمامية"
+                    else -> "خارجية"
+                }
+                sb.appendLine("كاميرا $id ($facing):")
+                sb.appendLine("  مستوى الدعم: " + hwLevelName(c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)))
+                val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                sb.appendLine("  القدرات: " + if (caps.isEmpty()) "أساسية فقط" else caps.joinToString("، ") { capName(it) })
+                val px = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                if (px != null) sb.appendLine("  الحساس: ${px.width}×${px.height} (%.1f ميجابكسل)".format(px.width * px.height / 1e6f))
+                val foc = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                if (foc != null) sb.appendLine("  البعد البؤري: " + foc.joinToString("، ") { "%.2f مم".format(it) })
+                val aper = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+                if (aper != null) sb.appendLine("  فتحة العدسة: " + aper.joinToString("، ") { "f/%.1f".format(it) })
+                val sens = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                if (sens != null) sb.appendLine("  حجم الحساس: %.2f×%.2f مم".format(sens.width, sens.height))
+                if (Build.VERSION.SDK_INT >= 28) {
+                    val phys = c.physicalCameraIds
+                    if (phys.isNotEmpty()) sb.appendLine("  كاميرات فرعية: " + phys.joinToString("، "))
+                }
+                if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
+                    val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    val raw = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                    sb.appendLine("  أحجام RAW: " + if (raw.isNullOrEmpty()) "لا شيء" else raw.take(3).joinToString("، ") { "${it.width}×${it.height}" } + " (${raw.size} حجم)")
+                } else sb.appendLine("  RAW: غير مدعوم")
+                sb.appendLine("")
+            }
+        } catch (e: Throwable) { sb.appendLine("تعذّر قراءة خصائص الكاميرا: ${e.javaClass.simpleName}") }
+        sb.appendLine("— معالج أوبو الخاص (CameraUnit) —")
+        sb.appendLine(probeCameraUnit())
+        sb.appendLine("")
+        sb.appendLine("ملاحظة: هذا الفحص يقرأ ما يعرضه النظام للتطبيقات فقط.")
+        return sb.toString()
+    }
+
+    private fun showDiag() {
+        if (diagBox != null) return
+        say("بفحص الجهاز…")
+        worker2.execute {
+            val report = try { buildDiagReport() } catch (t: Throwable) { "فشل الفحص: ${t.javaClass.simpleName}" }
+            ui.post {
+                say(null)
+                val box = FrameLayout(this).apply { setBackgroundColor(0xF2000000.toInt()); layoutDirection = View.LAYOUT_DIRECTION_RTL }
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(30), dp(18), dp(18)) }
+                val tv = TextView(this).apply {
+                    text = report; setTextColor(Color.WHITE); textSize = 13f
+                    typeface = Typeface.MONOSPACE; setTextIsSelectable(true)
+                }
+                col.addView(ScrollView(this).apply { addView(tv) }, LinearLayout.LayoutParams(-1, 0, 1f))
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+                val btnCopy = TextView(this).apply {
+                    text = "نسخ التقرير"; textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                    setPadding(dp(20), dp(10), dp(20), dp(10))
+                    background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(18).toFloat(); setColor(0xFF2E5AAC.toInt()) }
+                    setOnClickListener {
+                        try {
+                            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("camera diag", report))
+                            say("اتنسخ التقرير، تقدر تبعته"); ui.postDelayed({ say(null) }, 2000)
+                        } catch (e: Throwable) { say("النسخ ما نجحش") }
+                    }
+                }
+                val btnClose = TextView(this).apply {
+                    text = "إغلاق"; textSize = 14f; setTextColor(0xCCFFFFFF.toInt()); gravity = Gravity.CENTER
+                    setPadding(dp(20), dp(10), dp(20), dp(10))
+                    setOnClickListener { (box.parent as? FrameLayout)?.removeView(box); diagBox = null }
+                }
+                row.addView(btnCopy); row.addView(btnClose)
+                col.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+                box.addView(col, FrameLayout.LayoutParams(-1, -1))
+                (previewView.parent as FrameLayout).addView(box, FrameLayout.LayoutParams(-1, -1))
+                diagBox = box
+            }
+        }
+    }
 
     private fun newUri(tag: String): android.net.Uri? {
         val v = ContentValues().apply {

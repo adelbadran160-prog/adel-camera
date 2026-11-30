@@ -171,4 +171,58 @@ class PipelineTest {
         println("PARITY\n$sb")
         save(single, "stock_single"); save(fused, "stock_fused"); save(fast, "stock_fast"); save(fastSingle, "stock_fast1")
     }
+
+    @Test fun movingTreeGhost() {
+        val base = load("stock", 1280)
+        fun moved(im: Img, dx: Int, dy: Int): Img { // shift only the tree area (wind), like a real bracket
+            val o = Img(im.w, im.h, Array(3) { im.c[it].copyOf() })
+            for (y in 160 until 560) for (x in 100 until 520) for (c in 0..2) { val sx = (x - dx).coerceIn(0, im.w - 1); val sy = (y - dy).coerceIn(0, im.h - 1); o.c[c][y * im.w + x] = im.c[c][sy * im.w + sx] }
+            return o
+        }
+        val frames = listOf(base, moved(expo(base, -2f), 9, 4), moved(expo(base, 2f), -8, -5))
+        val low = frames.map { Fast.boxDown(it, 2) }
+        val t0 = System.currentTimeMillis()
+        val fast = Fast.process(Img(base.w, base.h, Array(3) { base.c[it].copyOf() }), low, 0, true)
+        println("ghost test fast ${System.currentTimeMillis() - t0} ms")
+        val ref1 = Fast.process(Img(base.w, base.h, Array(3) { base.c[it].copyOf() }), listOf(Fast.boxDown(base, 2)), 0, false)
+        save(fast, "ghost_fast3"); save(ref1, "ghost_single")
+        // smudge metric: mean abs colour+luma difference vs single-frame result in the sky just above the tree
+        var d = 0.0; var n = 0
+        for (y in 120 until 200) for (x in 120 until 480) for (c in 0..2) { d += abs(fast.c[c][y * base.w + x] - ref1.c[c][y * base.w + x]); n++ }
+        println("GHOST sky-above-tree mean abs diff 3-frame vs single: %.4f".format(d / n))
+    }
+
+    @Test fun quickKeepsColourAndBlacks() {
+        // QUICK path (single frame): the pipeline must not add a colour cast (the cyan-tint complaint)
+        // and must not lift the darkest percent (the haze complaint).
+        for (name in listOf("stock", "balcony", "hill", "indoor", "night", "a96")) {
+            val base = load(name, 1024)
+            val out = Fast.process(Img(base.w, base.h, Array(3) { base.c[it].copyOf() }), listOf(Fast.boxDown(base, 2)), 0, false)
+            noNan(out); save(out, "${name}_quick")
+            val gains = DoubleArray(3)
+            for (c in 0..2) { var a = 0.0; var b = 0.0; for (i in base.c[c].indices) { a += base.c[c][i]; b += out.c[c][i] }; gains[c] = b / a }
+            val spread = gains.max() - gains.min()
+            val lin = base.luma().also { it.sort() }; val lout = out.luma().also { it.sort() }
+            val p1in = lin[(lin.size * 0.01).toInt()]; val p1out = lout[(lout.size * 0.01).toInt()]
+            println("$name QUICK gains R/G/B %.3f/%.3f/%.3f spread %.3f | p1 %.3f->%.3f".format(gains[0], gains[1], gains[2], spread, p1in, p1out))
+            assertTrue("tint $name", spread < 0.06)
+            assertTrue("blacks $name", p1out <= p1in + 0.03)
+        }
+    }
+
+    @Test fun quickOnAdelPhonePhotos() {
+        // Real captures from the phone's stock app, used as pipeline inputs. Runs only when the files exist locally (never committed).
+        val names = listOf("adel_mosque", "adel_bigtree", "adel_closetree").filter { File(dir, "$it.jpg").exists() }
+        org.junit.Assume.assumeTrue(names.isNotEmpty())
+        for (name in names) {
+            val base = load(name, 1024)
+            val out = Fast.process(Img(base.w, base.h, Array(3) { base.c[it].copyOf() }), listOf(Fast.boxDown(base, 2)), 0, false)
+            noNan(out); save(out, "${name}_quick")
+            val gains = DoubleArray(3)
+            for (c in 0..2) { var a = 0.0; var b = 0.0; for (i in base.c[c].indices) { a += base.c[c][i]; b += out.c[c][i] }; gains[c] = b / a }
+            val lin = base.luma().also { it.sort() }; val lout = out.luma().also { it.sort() }
+            val p1in = lin[(lin.size * 0.01).toInt()]; val p1out = lout[(lout.size * 0.01).toInt()]
+            println("$name QUICK gains R/G/B %.3f/%.3f/%.3f spread %.3f | p1 %.3f->%.3f".format(gains[0], gains[1], gains[2], gains.max() - gains.min(), p1in, p1out))
+        }
+    }
 }
