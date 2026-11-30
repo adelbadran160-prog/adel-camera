@@ -18,6 +18,11 @@ import android.provider.MediaStore
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.widget.HorizontalScrollView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.android.gms.tasks.Tasks
 import android.content.ActivityNotFoundException
 import android.net.Uri
 import android.provider.Settings
@@ -63,7 +68,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     enum class Mode(val label: String) {
-        ILOOK("عادل"), QUICK("سريع"), OPPO_HDR("HDR أوبو"), OPPO_NIGHT("ليل أوبو")
+        QUICK("سريع"), ILOOK("جودة عالية"), PORTRAIT("بورتريه"), OPPO_HDR("HDR"), OPPO_NIGHT("ليل")
     }
 
     private lateinit var previewView: PreviewView
@@ -82,7 +87,8 @@ class MainActivity : AppCompatActivity() {
     private var mode = Mode.ILOOK
     private var busy = false
     @Volatile private var lastUri: Uri? = null
-    private val available = linkedSetOf(Mode.ILOOK, Mode.QUICK)
+    @Volatile private var note: String? = null
+    private val available = linkedSetOf(Mode.QUICK, Mode.ILOOK, Mode.PORTRAIT)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,33 +155,40 @@ class MainActivity : AppCompatActivity() {
         root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
         status = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 15f; gravity = Gravity.CENTER
-            setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0x88000000.toInt()); visibility = View.GONE
+            setPadding(dp(16), dp(10), dp(16), dp(10)); setBackgroundColor(0xAA000000.toInt()); visibility = View.GONE
         }
         root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(8), 0, dp(24)); setBackgroundColor(0x66000000) }
-        val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(14), 0, dp(26)); setBackgroundColor(0xE6000000.toInt()) }
+        val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0) }
         for (m in Mode.values()) {
             val tv = TextView(this).apply {
-                text = m.label; textSize = 15f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(14), dp(8), dp(14), dp(8)); visibility = if (m in available) View.VISIBLE else View.GONE
+                text = m.label; textSize = 14f; setTextColor(0xCCFFFFFF.toInt()); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setPadding(dp(14), dp(7), dp(14), dp(7)); visibility = if (m in available) View.VISIBLE else View.GONE
                 setOnClickListener { if (!busy) setMode(m) }
             }
-            modeViews[m] = tv; modes.addView(tv)
+            modeViews[m] = tv; modes.addView(tv, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(2); rightMargin = dp(2) })
         }
-        bottom.addView(modes, LinearLayout.LayoutParams(-2, -2))
-        shutter = View(this).apply {
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(dp(5), 0xFFBBBBBB.toInt()) }
+        val strip = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(modes, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER)); isFillViewport = true }
+        bottom.addView(strip, LinearLayout.LayoutParams(-1, -2))
+        shutter = FrameLayout(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.TRANSPARENT); setStroke(dp(4), Color.WHITE) }
+            val inner = View(this@MainActivity).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) } }
+            addView(inner, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER))
+            setOnTouchListener { v, e ->
+                when (e.action) { MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start(); MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }
+                false
+            }
             setOnClickListener { shoot() }
         }
-        bottom.addView(shutter, LinearLayout.LayoutParams(dp(76), dp(76)).apply { topMargin = dp(10) })
+        bottom.addView(shutter, LinearLayout.LayoutParams(dp(78), dp(78)).apply { topMargin = dp(16) })
         root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP; visibility = View.GONE
-            background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(10).toFloat(); setStroke(dp(2), Color.WHITE) }
+            background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(12).toFloat(); setStroke(dp(2), 0xCCFFFFFF.toInt()) }
             clipToOutline = true
         }
         thumb.setOnClickListener { openLast() }
-        root.addView(thumb, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.BOTTOM or Gravity.START).apply { leftMargin = dp(24); bottomMargin = dp(40) })
+        root.addView(thumb, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.BOTTOM or Gravity.START).apply { leftMargin = dp(28); bottomMargin = dp(39) })
         val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 val cam = camera ?: return true
@@ -202,7 +215,8 @@ class MainActivity : AppCompatActivity() {
     private fun refreshModeStyle() {
         for ((m, tv) in modeViews) {
             tv.visibility = if (m in available) View.VISIBLE else View.GONE
-            tv.setTextColor(if (m == mode) 0xFFFFD54F.toInt() else Color.WHITE)
+            tv.setTextColor(if (m == mode) 0xFFFFD54F.toInt() else 0xCCFFFFFF.toInt())
+            tv.background = if (m == mode) GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(18).toFloat(); setColor(0x33FFFFFF) } else null
         }
     }
 
@@ -312,6 +326,7 @@ class MainActivity : AppCompatActivity() {
         if (busy || imageCapture == null) return
         busy = true; shutter.alpha = 0.4f
         when (mode) {
+            Mode.PORTRAIT -> { say("بصوّر بورتريه… ثبّت التليفون"); takeOne { s -> finish0(); enqueue(listOf(s), false, true) } }
             Mode.QUICK -> { say("بصوّر…"); takeOne { s -> finish0(); enqueue(listOf(s), false) } }
             Mode.OPPO_HDR, Mode.OPPO_NIGHT -> {
                 say(if (mode == Mode.OPPO_NIGHT) "ثبّت التليفون… وضع الليل" else "بصوّر HDR…")
@@ -338,7 +353,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Capture is done; processing and saving run in the background so the user can shoot again. */
-    private fun enqueue(shots: List<Shot?>, fuse: Boolean) {
+    private fun enqueue(shots: List<Shot?>, fuse: Boolean, portrait: Boolean = false) {
         val ref = shots.firstOrNull()
         if (ref == null) { say("التصوير فشل، جرّب تاني"); return }
         pending++; ui.post { updatePending() }
@@ -352,6 +367,18 @@ class MainActivity : AppCompatActivity() {
                 val lows = if (fuse && allOk) shots.map { toImg(decode(it!!, 0, smp)) } else listOf(toImg(decode(ref, 0, smp)))
                 val full = toImg(decode(ref, LONG_SIDE))
                 val out = Fast.process(full, lows, 0, fuse && allOk && lows.size == 3 && lows.all { it.w == lows[0].w && it.h == lows[0].h })
+                if (portrait) {
+                    try {
+                        val sb = decode(ref, 640)
+                        val opts = SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build()
+                        val res = Tasks.await(Segmentation.getClient(opts).process(InputImage.fromBitmap(sb, 0)))
+                        val fb = res.buffer.asFloatBuffer(); val mw = res.width; val mh = res.height
+                        val mask = FloatArray(mw * mh) { fb.get() }
+                        val cov = Portrait.coverage(mask)
+                        if (cov < 0.03f || cov > 0.92f) note = "ما لقيتش شخص واضح في الصورة، اتحفظت من غير تغبيش"
+                        else Portrait.apply(out, mask, mw, mh)
+                    } catch (t: Throwable) { note = "البورتريه ماشتغلش (${t.javaClass.simpleName})، اتحفظت من غير تغبيش" }
+                }
                 val bmp = Bitmap.createBitmap(out.toArgb(), out.w, out.h, Bitmap.Config.ARGB_8888)
                 saveBitmap(bmp, "Adel")
                 val t = Bitmap.createScaledBitmap(bmp, 200, 200 * bmp.height / bmp.width, true)
@@ -362,7 +389,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updatePending() { if (pending > 0) say("بعالج $pending صورة…") else { say("اتحفظت. اضغط على الصورة الصغيرة عشان تفتحها"); ui.postDelayed({ if (pending == 0) say(null) }, 3500) } }
+    private fun updatePending() { if (pending > 0) say("بعالج $pending صورة…") else { say(note ?: "اتحفظت. اضغط على الصورة الصغيرة عشان تفتحها"); note = null; ui.postDelayed({ if (pending == 0) say(null) }, 4000) } }
 
     private fun newUri(tag: String): android.net.Uri? {
         val v = ContentValues().apply {

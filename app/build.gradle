@@ -9,8 +9,9 @@ android {
         applicationId 'com.adelcam.app'
         minSdk 26
         targetSdk 34
-        versionCode 5
-        versionName '0.3.1'
+        versionCode 10
+        versionName '0.4.0'
+        ndk { abiFilters 'arm64-v8a' }
     }
     signingConfigs {
         release {
@@ -34,5 +35,6 @@ dependencies {
     implementation "androidx.camera:camera-extensions:$camerax"
     implementation project(':core')
     implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'com.google.mlkit:segmentation-selfie:16.0.0-beta6'
     implementation 'androidx.core:core-ktx:1.13.1'
 }

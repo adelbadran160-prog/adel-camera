@@ -142,8 +142,33 @@ class PipelineTest {
         val mask = FloatArray(mw * mh) { i -> val x = (i % mw) / mw.toFloat() - 0.62f; val y = (i / mw) / mh.toFloat() - 0.55f; if ((x * x) / 0.05f + (y * y) / 0.2f < 1f) 1f else 0f }
         val t0 = System.currentTimeMillis()
         val o = Img(b.w, b.h, Array(3) { b.c[it].copyOf() })
-        val cov = Portrait.apply(o, mask, mw, mh)
+        Portrait.apply(o, mask, mw, mh); val cov = Portrait.coverage(mask)
         println("portrait ${b.w}x${b.h} ${System.currentTimeMillis() - t0} ms coverage=$cov")
         noNan(o); save(b, "portrait_0_before"); save(o, "portrait_1_after")
+    }
+
+    private fun parity(name: String, im: Img): String {
+        val w = im.w; val h = im.h; val l = im.luma()
+        val sorted = l.copyOf().also { it.sort() }
+        fun pc(p: Double) = sorted[((sorted.size - 1) * p).toInt()]
+        var sat = 0.0; for (i in l.indices) { val r = im.c[0][i]; val g = im.c[1][i]; val b = im.c[2][i]; val mx = maxOf(r, g, b); val mn = minOf(r, g, b); sat += (mx - mn) / maxOf(mx, 1e-3f) }
+        var ss = 0.0; var sn = 0; for (y in 0 until (h * 0.12).toInt()) for (x in (w * 0.1).toInt() until (w * 0.9).toInt()) { val i = y * w + x; val r = im.c[0][i]; val g = im.c[1][i]; val b = im.c[2][i]; ss += (maxOf(r, g, b) - minOf(r, g, b)) / maxOf(maxOf(r, g, b), 1e-3f); sn++ }
+        var gs = 0.0; var gm = 0.0; var gn = 0; for (i in (h * 0.7).toInt() * w until w * h) { gm += l[i]; gn++ }; gm /= gn; for (i in (h * 0.7).toInt() * w until w * h) gs += (l[i] - gm) * (l[i] - gm)
+        var gr = 0.0; for (y in 0 until h - 1) for (x in 0 until w - 1) { val i = y * w + x; gr += abs(l[i + 1] - l[i]) + abs(l[i + w] - l[i]) }
+        return "%s: mean %.3f p1 %.3f p5 %.3f p50 %.3f p95 %.3f | skySat %.2f | sat %.3f | groundStd %.3f | sharp %.4f".format(name, l.average(), pc(0.01), pc(0.05), pc(0.5), pc(0.95), ss / sn, sat / l.size, Math.sqrt(gs / gn), gr / 2 / (w * h))
+    }
+
+    @Test fun stockParity() {
+        val base = load("stock", 1280)
+        val single = Look.apply(base, Look.SINGLE_FRAME)
+        val frames = listOf(base, expo(base, -2f), expo(base, 2f))
+        val fused = Look.apply(Merge.fuse(frames, 0), Look.AFTER_FUSION)
+        val low = frames.map { Fast.boxDown(it, 2) }
+        val fast = Fast.process(Img(base.w, base.h, Array(3) { base.c[it].copyOf() }), low, 0, true)
+        val fastSingle = Fast.process(Img(base.w, base.h, Array(3) { base.c[it].copyOf() }), listOf(Fast.boxDown(base, 2)), 0, false)
+        val sb = StringBuilder()
+        for ((n, im) in listOf("STOCK" to base, "single-look" to single, "fused-slow" to fused, "fast-3frame" to fast, "fast-1frame" to fastSingle)) sb.appendLine(parity(n, im))
+        println("PARITY\n$sb")
+        save(single, "stock_single"); save(fused, "stock_fused"); save(fast, "stock_fast"); save(fastSingle, "stock_fast1")
     }
 }

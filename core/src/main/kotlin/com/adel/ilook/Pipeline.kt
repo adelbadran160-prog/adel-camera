@@ -118,6 +118,7 @@ object Ops {
         return if (x <= 0.0031308f) x * 12.92f else 1.055f * x.pow(1 / 2.4f) - 0.055f
     }
 
+    fun smooth(a: Float, b: Float, x: Float): Float { val t = ((x - a) / (b - a)).coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
     fun percentile(a: FloatArray, p: Float): Float {
         val step = max(1, a.size / 60000)
         val s = FloatArray((a.size + step - 1) / step)
@@ -216,6 +217,7 @@ object Merge {
                 o
             }
         }
+        val brighter = BooleanArray(aligned.size) { j -> aligned[j].luma().average() > refL.average() }
         // weights
         val weights = ArrayList<FloatArray>()
         for ((i, f) in aligned.withIndex()) {
@@ -259,6 +261,11 @@ object Merge {
                 var v = (lap[k] + 0.02f) * (sat + 0.02f) * (e + 0.001f)
                 if (ghost != null) v *= exp(-(ghost[k] * ghost[k]) / (2 * 0.06f * 0.06f)).coerceAtLeast(0.02f)
                 if (i == refIndex) v *= 1.15f
+                else {
+                    val rl = refL[k]
+                    val gate = if (brighter[i]) 1f - Ops.smooth(0.15f, 0.38f, rl) else Ops.smooth(0.80f, 0.93f, rl)
+                    v *= gate.coerceAtLeast(0.002f)
+                }
                 wt[k] = v
             }
             weights.add(wt)
@@ -324,13 +331,13 @@ object Look {
     fun apply(src: Img, k: Float = 1f): Img = finishFull(tone(src, k), k)
 
     /** Global+local tone, contrast, colour. Cheap enough to run on a small proxy. */
-    fun tone(src: Img, k: Float): Img {
+    fun tone(src: Img, k: Float, bpRef: Float? = null): Img {
         val w = src.w; val h = src.h; val n = w * h
         val lin = Array(3) { ch -> FloatArray(n) { Ops.s2l(src.c[ch][it]) } }
         var L = FloatArray(n) { 0.2126f * lin[0][it] + 0.7152f * lin[1][it] + 0.0722f * lin[2][it] }
         // auto exposure toward median 0.40 (sRGB), capped
         val med = Ops.percentile(FloatArray(n) { Ops.l2s(L[it]) }, 0.5f).coerceAtLeast(0.02f)
-        val ev = (log2(Ops.s2l(0.40f) / Ops.s2l(med))).coerceIn(-0.35f, 0.6f) * 0.6f * k
+        val ev = (log2(Ops.s2l(0.40f) / Ops.s2l(med))).coerceIn(0f, 0.35f) * 0.5f * k
         val g0 = 2f.pow(ev)
         for (ch in 0 until 3) for (i in 0 until n) lin[ch][i] *= g0
         L = FloatArray(n) { 0.2126f * lin[0][it] + 0.7152f * lin[1][it] + 0.0722f * lin[2][it] }
@@ -342,7 +349,7 @@ object Look {
         for (i in 0 until n) {
             val sh = ((mid - base[i]) / (mid - lo + 1e-4f)).coerceIn(0f, 1f)
             val hl = ((base[i] - mid) / (hi - mid + 1e-4f)).coerceIn(0f, 1f)
-            val nb = base[i] + 0.95f * k * sh.pow(1.3f) - 0.15f * k * hl
+            val nb = base[i] + 0.40f * k * sh.pow(1.8f) - 0.03f * k * hl
             val detail = logL[i] - base[i]
             val nL = 2f.pow(nb + detail * (1f + 0.10f * k))
             val gain = (nL / (L[i] + 1e-4f)).coerceIn(0.6f, 3.5f)
@@ -356,8 +363,8 @@ object Look {
         val s = Array(3) { ch -> FloatArray(n) { Ops.l2s(lin[ch][it]) } }
         // mild contrast, shadow safe
         for (ch in 0 until 3) for (i in 0 until n) {
-            var t = s[ch][i].coerceIn(0f, 1f).pow(1f - 0.08f * k)
-            t += 0.12f * k * max(t - 0.5f, 0f) * (1 - t) * 2
+            var t = s[ch][i].coerceIn(0f, 1f).pow(1f - 0.02f * k)
+            t += 0.30f * k * (t - 0.5f) * (1 - t) * t * 2
             s[ch][i] = t.coerceIn(0f, 1f)
         }
         // faint warmth
@@ -373,11 +380,19 @@ object Look {
         for (i in 0 until n) {
             val r = s[0][i]; val g = s[1][i]; val b = s[2][i]
             val mx = max(r, max(g, b)); val mn = min(r, min(g, b)); val sat = (mx - mn) / (mx + 1e-4f)
-            val amt = 0.15f * k * (1 - sat) * (1 - 0.8f * skinS[i])
+            val amt = 0.30f * k * (1 - sat) * (1 - 0.8f * skinS[i])
             val gr = 0.299f * r + 0.587f * g + 0.114f * b
             s[0][i] = (gr + (r - gr) * (1 + amt)).coerceIn(0f, 1f)
             s[1][i] = (gr + (g - gr) * (1 + amt)).coerceIn(0f, 1f)
             s[2][i] = (gr + (b - gr) * (1 + amt)).coerceIn(0f, 1f)
+        }
+        // keep true blacks: do not let the shadow work raise the darkest 1% above the source
+        run {
+            val inY = FloatArray(n) { 0.299f * src.c[0][it] + 0.587f * src.c[1][it] + 0.114f * src.c[2][it] }
+            val outY = FloatArray(n) { 0.299f * s[0][it] + 0.587f * s[1][it] + 0.114f * s[2][it] }
+            val target = bpRef ?: Ops.percentile(inY, 0.01f)
+            val bp = (Ops.percentile(outY, 0.01f) - target).coerceIn(0f, 0.15f)
+            if (bp > 0.002f) for (ch in 0 until 3) for (i in 0 until n) s[ch][i] = ((s[ch][i] - bp) / (1f - bp)).coerceIn(0f, 1f)
         }
         return Img(w, h, s)
     }
@@ -388,14 +403,14 @@ object Look {
         val out = Img(w, h)
         val Y = FloatArray(n) { 255f * (0.299f * s.c[0][it] + 0.587f * s.c[1][it] + 0.114f * s.c[2][it]) }
         val dn = Ops.gauss(Y, w, h, 0.9f)
-        for (i in 0 until n) { val d = (1 - Y[i] / 110f).coerceIn(0f, 1f) * 0.6f; Y[i] = Y[i] * (1 - d) + dn[i] * d }
+        for (i in 0 until n) { val d = (1 - Y[i] / 70f).coerceIn(0f, 1f) * 0.5f; Y[i] = Y[i] * (1 - d) + dn[i] * d }
         val wide = Ops.gauss(Y, w, h, 20f)
-        for (i in 0 until n) Y[i] += 0.18f * k * (Y[i] - wide[i])
+        for (i in 0 until n) Y[i] += 0.28f * k * (Y[i] - wide[i])
         val fine = Ops.gauss(Y, w, h, 1.4f)
         val cs = Array(3) { ch -> Ops.gauss(FloatArray(n) { s.c[ch][it] * 255f - 255f * (0.299f * s.c[0][it] + 0.587f * s.c[1][it] + 0.114f * s.c[2][it]) }, w, h, 1.0f) }
         for (i in 0 until n) {
             val m = (abs(Y[i] - fine[i]) / 6f).coerceIn(0f, 1f)
-            var v = Y[i] + 0.55f * (Y[i] - fine[i]) * m
+            var v = Y[i] + 0.62f * (Y[i] - fine[i]) * m
             if (v > 225f) v = 225f + 28f * Math.tanh(((v - 225f) / 28f).toDouble()).toFloat()
             for (ch in 0 until 3) out.c[ch][i] = ((v + cs[ch][i]) / 255f).coerceIn(0f, 1f)
         }
@@ -410,9 +425,9 @@ object Look {
         Ops.par(h) { y ->
             for (i in y * w until (y + 1) * w) {
                 val d = Y[i] - fine[i]
-                val dark = ((1 - Y[i] / 110f).coerceIn(0f, 1f) * (0.6f + 0.35f * (boost?.get(i) ?: 0f))).coerceAtMost(0.92f)
+                val dark = ((1 - Y[i] / 70f).coerceIn(0f, 1f) * (0.5f + 0.4f * (boost?.get(i) ?: 0f))).coerceAtMost(0.9f)
                 val m = (abs(d) / (6f + 10f * dark)).coerceIn(0f, 1f)   // noisy dark areas: sharpen less
-                var v = fine[i] * dark + Y[i] * (1 - dark) + 0.55f * d * m * (1 - dark)      // denoise dark areas, sharpen edges
+                var v = fine[i] * dark + Y[i] * (1 - dark) + 0.62f * d * m * (1 - dark)      // denoise dark areas, sharpen edges
                 if (v > 225f) v = 225f + 28f * Math.tanh(((v - 225f) / 28f).toDouble()).toFloat()
                 val dv = (v - Y[i]) / 255f
                 for (ch in 0 until 3) s.c[ch][i] = (s.c[ch][i] + dv).coerceIn(0f, 1f)
@@ -458,7 +473,8 @@ object Fast {
         val ref = lowFrames[lowRef]
         val fused = if (fuse && lowFrames.size > 1) Merge.fuse(lowFrames, lowRef) else ref
         val k = if (fuse && lowFrames.size > 1) Look.AFTER_FUSION else Look.SINGLE_FRAME
-        val toned = Look.tone(fused, k)
+        val refY = FloatArray(ref.w * ref.h) { 0.299f * ref.c[0][it] + 0.587f * ref.c[1][it] + 0.114f * ref.c[2][it] }
+        val toned = Look.tone(fused, k, Ops.percentile(refY, 0.01f) + (if (k < 0.99f) 0.012f else 0f))
         val lw = ref.w; val lh = ref.h; val w = full.w; val h = full.h; val n = w * h
         // per-channel ratios on the proxy
         val ratio = Array(3) { ch -> Ops.gauss(FloatArray(lw * lh) { ((toned.c[ch][it] + 0.02f) / (ref.c[ch][it] + 0.02f)).coerceIn(0.25f, 6f) }, lw, lh, 1.5f) }
@@ -505,13 +521,23 @@ object Fast {
 }
 
 
-/** Portrait: soft background blur using a person mask (any resolution), edges snapped to the photo with a guided filter. */
+/** Portrait: soft background blur using a person mask (any resolution), edges snapped to the photo with a guided filter.
+ *  Memory-light: only small arrays are allocated; the full-size image is composited in place, row by row. */
 object Portrait {
-    /** mask values 0..1 (1 = person), size mw x mh, same framing as img. Returns coverage of the final mask (0..1). */
-    fun apply(img: Img, mask: FloatArray, mw: Int, mh: Int): Float {
+    /** Mean of a mask (0..1), used to decide whether a person was found at all. */
+    fun coverage(mask: FloatArray): Float { var s = 0.0; for (v in mask) s += v; return (s / mask.size).toFloat() }
+
+    private fun samp(a: FloatArray, aw: Int, ah: Int, x: Int, y: Int, w: Int, h: Int): Float {
+        val fx = ((x + 0.5f) * aw / w - 0.5f).coerceIn(0f, aw - 1f); val fy = ((y + 0.5f) * ah / h - 0.5f).coerceIn(0f, ah - 1f)
+        val x0 = fx.toInt(); val y0 = fy.toInt(); val x1 = min(x0 + 1, aw - 1); val y1 = min(y0 + 1, ah - 1)
+        val tx = fx - x0; val ty = fy - y0
+        return (a[y0 * aw + x0] * (1 - tx) + a[y0 * aw + x1] * tx) * (1 - ty) + (a[y1 * aw + x0] * (1 - tx) + a[y1 * aw + x1] * tx) * ty
+    }
+
+    /** mask: 1 = person, size mw x mh, same framing as img. img is changed in place. */
+    fun apply(img: Img, mask: FloatArray, mw: Int, mh: Int) {
         val w = img.w; val h = img.h
         val hw = w / 2; val hh = h / 2
-        // refine mask at half res
         val m0 = Ops.up(mask, mw, mh, hw, hh)
         for (i in m0.indices) { val t = ((m0[i] - 0.25f) / 0.5f).coerceIn(0f, 1f); m0[i] = t * t * (3 - 2 * t) }
         val guide = FloatArray(hw * hh) { i ->
@@ -520,8 +546,6 @@ object Portrait {
         }
         val mr = Fast.guided(guide, m0, hw, hh, max(4, max(hw, hh) / 220), 0.0006f)
         for (i in mr.indices) mr[i] = mr[i].coerceIn(0f, 1f)
-        var cov = 0.0; for (v in mr) cov += v; cov /= mr.size
-        // background-only blur at quarter res (normalised, so subject colours never bleed into the blur)
         val qw = w / 4; val qh = h / 4
         val sigma = max(w, h) / 90f / 4f
         val mq = Ops.up(mr, hw, hh, qw, qh)
@@ -531,17 +555,17 @@ object Portrait {
             val src = img.c[ch]
             val q = FloatArray(qw * qh) { i -> val x = (i % qw) * 4; val y = (i / qw) * 4; val j = (y + 2).coerceAtMost(h - 1) * w + (x + 2).coerceAtMost(w - 1); src[j] * wq[i] }
             val num = Ops.gauss(q, qw, qh, sigma)
-            val b = FloatArray(qw * qh) { num[it] / den[it].coerceAtLeast(1e-3f) }
-            Ops.up(b, qw, qh, w, h)
+            FloatArray(qw * qh) { num[it] / den[it].coerceAtLeast(1e-3f) }
         }
-        val mf = Ops.up(mr, hw, hh, w, h)
         Ops.par(h) { y ->
-            for (i in y * w until (y + 1) * w) {
-                val a = mf[i].coerceIn(0f, 1f)
-                if (a < 0.999f) for (ch in 0 until 3) img.c[ch][i] = (img.c[ch][i] * a + blurred[ch][i] * (1 - a)).coerceIn(0f, 1f)
+            for (x in 0 until w) {
+                val a = samp(mr, hw, hh, x, y, w, h).coerceIn(0f, 1f)
+                if (a < 0.999f) {
+                    val i = y * w + x
+                    for (ch in 0 until 3) img.c[ch][i] = (img.c[ch][i] * a + samp(blurred[ch], qw, qh, x, y, w, h) * (1 - a)).coerceIn(0f, 1f)
+                }
             }
         }
-        return cov.toFloat()
     }
     private fun lum(im: Img, j: Int): Float { val k = j.coerceAtMost(im.w * im.h - 1); return 0.299f * im.c[0][k] + 0.587f * im.c[1][k] + 0.114f * im.c[2][k] }
 }
