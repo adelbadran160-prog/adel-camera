@@ -97,7 +97,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { saveText("CRASH_${System.currentTimeMillis()}.txt", "crash on thread " + t.name + "\n" + android.util.Log.getStackTraceString(e)) } catch (x: Throwable) { }
+            prevHandler?.uncaughtException(t, e) ?: android.os.Process.killProcess(android.os.Process.myPid())
+        }
         buildUi()
+        worker2.execute { if (hasCrashReport()) { say("فيه تقرير خطأ من المرة اللي فاتت في Download/Adel — ابعته لنا لو سمحت"); ui.postDelayed({ say(null) }, 8000) } }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else ActivityCompat.requestPermissions(this, permsNeeded(), 10)
         worker2.execute { loadLast() }
@@ -385,6 +391,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePending() { if (pending > 0) say("بعالج $pending صورة…") else { say(note ?: "اتحفظت. اضغط على الصورة الصغيرة عشان تفتحها"); note = null; ui.postDelayed({ if (pending == 0) say(null) }, 4000) } }
 
+    private fun hasCrashReport(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Downloads._ID), MediaStore.Downloads.DISPLAY_NAME + " LIKE 'CRASH_%'", null, null)?.use { it.moveToFirst() } == true
+            } else {
+                java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Adel").listFiles()?.any { it.name.startsWith("CRASH_") } == true
+            }
+        } catch (e: Throwable) { false }
+    }
+
     // ---------- device diagnostics ----------
 
     private fun hwLevelName(v: Int?) = when (v) {
@@ -432,9 +448,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildDiagReport(): String {
         val sb = StringBuilder()
-        sb.appendLine("تقرير فحص الكاميرا — تطبيق عادل 0.5.1")
+        sb.appendLine("تقرير فحص الكاميرا — تطبيق عادل 0.5.2")
         sb.appendLine("الجهاز: ${Build.MANUFACTURER} ${Build.MODEL} — أندرويد ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         sb.appendLine("إصدار CameraX في التطبيق: ${BuildConfig.CAMERAX_VERSION}")
+        val camNow = camera
+        sb.appendLine("RAW عبر CameraX: " + if (camNow == null) "غير معروف (الكاميرا لم تفتح بعد)" else try {
+            val s = ImageCapture.getImageCaptureCapabilities(camNow.cameraInfo).supportedOutputFormats
+            if (s.contains(ImageCapture.OUTPUT_FORMAT_RAW)) "مدعوم (RAW)" else if (s.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) "مدعوم (RAW+JPEG)" else "غير مدعوم"
+        } catch (e: Throwable) { "تعذّر الفحص" })
         sb.appendLine("")
         sb.appendLine("— إضافات الكاميرا (معالجة الشركة من داخل التطبيق) —")
         val ext = extensions
@@ -541,65 +562,81 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("UnsafeOptInUsageError")
+    private fun rawFail(ts: Long, msg: String, watch: Runnable?) {
+        if (watch != null) ui.removeCallbacks(watch)
+        say(msg)
+        worker2.execute { try { saveText("RAWPROBE_${ts}_partial.txt", buildRawReport()) } catch (x: Throwable) { } }
+        rawBusy = false
+        ui.post { shutter.alpha = 1f; ui.postDelayed({ say(null) }, 5000); bind() }
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
     private fun rawProbe() {
         if (rawBusy || busy) return
-        if (Build.VERSION.SDK_INT < 29) { say("فحص RAW يحتاج أندرويد 10 أو أحدث"); ui.postDelayed({ say(null) }, 2500); return }
-        val cam = camera
-        val p = provider
-        if (cam == null || p == null) { say("الكاميرا مش جاهزة بعد"); ui.postDelayed({ say(null) }, 2000); return }
-        val caps = ImageCapture.getImageCaptureCapabilities(cam.cameraInfo)
-        if (!caps.supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
-            say("الموبايل لا يدعم التقاط RAW من داخل التطبيق"); ui.postDelayed({ say(null) }, 2500); return
-        }
-        rawBusy = true; shutter.alpha = 0.4f
-        val ts = System.currentTimeMillis()
-        val rawOpts = outOpts("RAWPROBE_$ts.dng", "image/x-adobe-dng")
-        val jpgOpts = outOpts("RAWPROBE_$ts.jpg", "image/jpeg")
-        if (rawOpts == null || jpgOpts == null) { say("ما قدرتش أفتح مكان الحفظ"); rawBusy = false; shutter.alpha = 1f; return }
-        say("ثبّت التليفون على مشهد فيه تفاصيل… هصوّر RAW خلال ثانية")
-        val b = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
-        val x = Camera2Interop.Extender(b)
-        x.setSessionCaptureCallback(object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(session: android.hardware.camera2.CameraCaptureSession, request: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) { lastRawResult = result }
-        })
-        val rawCap = b.build()
-        val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
         try {
-            p.unbindAll()
-            camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, rawCap)
-        } catch (e: Exception) {
-            say("ما قدرتش أفتح وضع RAW: ${e.javaClass.simpleName}"); rawBusy = false; shutter.alpha = 1f; bind(); return
-        }
-        ui.postDelayed({
+            if (Build.VERSION.SDK_INT < 29) { say("فحص RAW يحتاج أندرويد 10 أو أحدث"); ui.postDelayed({ say(null) }, 2500); return }
+            val cam = camera
+            val p = provider
+            if (cam == null || p == null) { say("الكاميرا مش جاهزة بعد"); ui.postDelayed({ say(null) }, 2000); return }
+            val supports = try { ImageCapture.getImageCaptureCapabilities(cam.cameraInfo).supportedOutputFormats } catch (e: Throwable) { null }
+            if (supports == null || !(supports.contains(ImageCapture.OUTPUT_FORMAT_RAW) || supports.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG))) {
+                say("الموبايل لا يدعم التقاط RAW من داخل التطبيق"); ui.postDelayed({ say(null) }, 2500); return
+            }
+            rawBusy = true; shutter.alpha = 0.4f
+            val ts = System.currentTimeMillis()
+            val rawOpts = outOpts("RAWPROBE_$ts.dng", "image/x-adobe-dng")
+            if (rawOpts == null) { rawFail(ts, "ما قدرتش أفتح مكان الحفظ", null); return }
+            say("ثبّت التليفون على مشهد فيه تفاصيل… هصوّر RAW خلال ثانية")
+            val fmt = if (supports.contains(ImageCapture.OUTPUT_FORMAT_RAW)) ImageCapture.OUTPUT_FORMAT_RAW else ImageCapture.OUTPUT_FORMAT_RAW_JPEG
+            val b = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setOutputFormat(fmt)
+            val x = Camera2Interop.Extender(b)
+            x.setSessionCaptureCallback(object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: android.hardware.camera2.CameraCaptureSession, request: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) { lastRawResult = result }
+            })
+            val rawCap = b.build()
+            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
             try {
-                rawCap.takePicture(rawOpts, jpgOpts, worker2, object : ImageCapture.OnImageSavedCallback {
-                    var saved = 0
-                    var failed = false
-                    @Synchronized fun oneDone(ok: Boolean) {
-                        if (!ok) failed = true
-                        saved++
-                        if (saved >= 2) {
-                            if (failed) { say("التقاط RAW فشل جزئيا، جرّب تاني"); rawBusy = false; ui.post { shutter.alpha = 1f }; bind() }
-                            else finishRaw(ts)
+                p.unbindAll()
+                camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, rawCap)
+            } catch (e: Throwable) { rawFail(ts, "ما قدرتش أفتح وضع RAW: ${e.javaClass.simpleName}", null); return }
+            val watch = Runnable { if (rawBusy) rawFail(ts, "التقاط RAW مش بيستجيب على الموبايل ده (مهلة 12 ثانية)", null) }
+            ui.postDelayed(watch, 12000)
+            ui.postDelayed({
+                if (!rawBusy) return@postDelayed
+                try {
+                    rawCap.takePicture(rawOpts, worker2, object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(res: ImageCapture.OutputFileResults) {
+                            if (!rawBusy) return
+                            ui.removeCallbacks(watch)
+                            publishSaved(res.savedUri)
+                            finishRaw(ts)
                         }
-                    }
-                    override fun onImageSaved(res: ImageCapture.OutputFileResults) { publishSaved(res.savedUri); oneDone(true) }
-                    override fun onError(e: ImageCaptureException) { oneDone(false) }
-                })
-            } catch (e: Exception) { say("فشل التقاط RAW"); rawBusy = false; ui.post { shutter.alpha = 1f }; bind() }
-        }, 1200)
+                        override fun onError(e: ImageCaptureException) {
+                            if (!rawBusy) return
+                            rawFail(ts, "فشل التقاط RAW (كود ${e.imageCaptureError})", watch)
+                        }
+                    })
+                } catch (e: Throwable) { if (rawBusy) rawFail(ts, "فشل الالتقاط: ${e.javaClass.simpleName}", watch) }
+            }, 1200)
+        } catch (e: Throwable) {
+            say("خطأ أثناء فحص RAW: ${e.javaClass.simpleName}")
+            rawBusy = false; shutter.alpha = 1f
+            ui.postDelayed({ say(null) }, 4000)
+            ui.post { bind() }
+        }
     }
 
     private fun finishRaw(ts: Long) {
         worker2.execute {
             try {
                 saveText("RAWPROBE_$ts.txt", buildRawReport())
-                say("اتحفظت صورة RAW وJPEG في Pictures/Adel وتقرير في Download/Adel — ابعت التلاتة لنا")
-            } catch (t: Throwable) { say("اتحفظت الصور لكن التقرير النصي فشل — ابعت الصورتين") }
+                say("اتحفظت صورة RAW في Pictures/Adel وتقرير في Download/Adel — ابعتهم لنا")
+            } catch (t: Throwable) { say("اتحفظت الصورة لكن التقرير النصي فشل — ابعت الصورة") }
             ui.postDelayed({ say(null) }, 6000)
-            rawBusy = false; ui.post { shutter.alpha = 1f }; bind()
+            rawBusy = false
+            ui.post { shutter.alpha = 1f; bind() }
         }
     }
 
@@ -666,7 +703,7 @@ class MainActivity : AppCompatActivity() {
         if (r == null) capturePairs.add("warning" to "no TotalCaptureResult recorded")
         else try { for (k in r.keys) capturePairs.add(k.name to try { dumpVal(r.get(k)) } catch (e: Throwable) { "err" }) } catch (e: Throwable) { capturePairs.add("capture_error" to e.javaClass.simpleName) }
         return RawDump.format(
-            "RAW probe — تطبيق عادل 0.5.1\nالجهاز: ${Build.MANUFACTURER} ${Build.MODEL} — أندرويد ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) — CameraX ${BuildConfig.CAMERAX_VERSION}",
+            "RAW probe — تطبيق عادل 0.5.2\nالجهاز: ${Build.MANUFACTURER} ${Build.MODEL} — أندرويد ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) — CameraX ${BuildConfig.CAMERAX_VERSION}",
             listOf("static characteristics" to staticPairs, "last capture result (all keys)" to capturePairs))
     }
 
