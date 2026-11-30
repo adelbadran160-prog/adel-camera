@@ -89,6 +89,8 @@ class MainActivity : AppCompatActivity() {
     private var mode = Mode.QUICK
     private var busy = false
     private var diagBox: FrameLayout? = null
+    private var rawBusy = false
+    @Volatile private var lastRawResult: android.hardware.camera2.TotalCaptureResult? = null
     @Volatile private var lastUri: Uri? = null
     @Volatile private var note: String? = null
     private val available = linkedSetOf(Mode.QUICK, Mode.PORTRAIT)
@@ -167,7 +169,15 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(14).toFloat(); setColor(0x55000000) }
             setOnClickListener { showDiag() }
         }
-        root.addView(diag, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { topMargin = dp(10); rightMargin = dp(10) })
+        val rawBtn = TextView(this).apply {
+            text = "RAW"; textSize = 12f; setTextColor(0xCCFFFFFF.toInt()); gravity = Gravity.CENTER
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(14).toFloat(); setColor(0x55000000) }
+            setOnClickListener { rawProbe() }
+        }
+        val corner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            addView(diag); addView(rawBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) }) }
+        root.addView(corner, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { topMargin = dp(10); rightMargin = dp(10) })
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(14), 0, dp(26)); setBackgroundColor(0xE6000000.toInt()) }
         val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0) }
         for (m in Mode.values()) {
@@ -326,7 +336,7 @@ class MainActivity : AppCompatActivity() {
     private fun toImg(b: Bitmap): Img { val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height); return Img.fromArgb(px, b.width, b.height) }
 
     private fun shoot() {
-        if (busy || imageCapture == null) return
+        if (busy || rawBusy || imageCapture == null) return
         busy = true; shutter.alpha = 0.4f
         when (mode) {
             Mode.PORTRAIT -> { say("بصوّر بورتريه… ثبّت التليفون"); takeOne { s -> finish0(); enqueue(s, true) } }
@@ -422,7 +432,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildDiagReport(): String {
         val sb = StringBuilder()
-        sb.appendLine("تقرير فحص الكاميرا — تطبيق عادل 0.5.0")
+        sb.appendLine("تقرير فحص الكاميرا — تطبيق عادل 0.5.1")
         sb.appendLine("الجهاز: ${Build.MANUFACTURER} ${Build.MODEL} — أندرويد ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         sb.appendLine("إصدار CameraX في التطبيق: ${BuildConfig.CAMERAX_VERSION}")
         sb.appendLine("")
@@ -513,6 +523,151 @@ class MainActivity : AppCompatActivity() {
                 diagBox = box
             }
         }
+    }
+
+    // ---------- RAW probe (phase 0): one DNG + one JPEG + full metadata dump ----------
+
+    private fun outOpts(name: String, mime: String): ImageCapture.OutputFileOptions? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val v = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, mime)
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Adel"); put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        return ImageCapture.OutputFileOptions.Builder(contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v).build()
+    }
+
+    private fun publishSaved(uri: Uri?) {
+        if (uri != null && Build.VERSION.SDK_INT >= 29) contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun rawProbe() {
+        if (rawBusy || busy) return
+        if (Build.VERSION.SDK_INT < 29) { say("فحص RAW يحتاج أندرويد 10 أو أحدث"); ui.postDelayed({ say(null) }, 2500); return }
+        val cam = camera
+        val p = provider
+        if (cam == null || p == null) { say("الكاميرا مش جاهزة بعد"); ui.postDelayed({ say(null) }, 2000); return }
+        val caps = ImageCapture.getImageCaptureCapabilities(cam.cameraInfo)
+        if (!caps.supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
+            say("الموبايل لا يدعم التقاط RAW من داخل التطبيق"); ui.postDelayed({ say(null) }, 2500); return
+        }
+        rawBusy = true; shutter.alpha = 0.4f
+        val ts = System.currentTimeMillis()
+        val rawOpts = outOpts("RAWPROBE_$ts.dng", "image/x-adobe-dng")
+        val jpgOpts = outOpts("RAWPROBE_$ts.jpg", "image/jpeg")
+        if (rawOpts == null || jpgOpts == null) { say("ما قدرتش أفتح مكان الحفظ"); rawBusy = false; shutter.alpha = 1f; return }
+        say("ثبّت التليفون على مشهد فيه تفاصيل… هصوّر RAW خلال ثانية")
+        val b = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+        val x = Camera2Interop.Extender(b)
+        x.setSessionCaptureCallback(object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(session: android.hardware.camera2.CameraCaptureSession, request: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) { lastRawResult = result }
+        })
+        val rawCap = b.build()
+        val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+        try {
+            p.unbindAll()
+            camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, rawCap)
+        } catch (e: Exception) {
+            say("ما قدرتش أفتح وضع RAW: ${e.javaClass.simpleName}"); rawBusy = false; shutter.alpha = 1f; bind(); return
+        }
+        ui.postDelayed({
+            try {
+                rawCap.takePicture(rawOpts, jpgOpts, worker2, object : ImageCapture.OnImageSavedCallback {
+                    var saved = 0
+                    var failed = false
+                    @Synchronized fun oneDone(ok: Boolean) {
+                        if (!ok) failed = true
+                        saved++
+                        if (saved >= 2) {
+                            if (failed) { say("التقاط RAW فشل جزئيا، جرّب تاني"); rawBusy = false; ui.post { shutter.alpha = 1f }; bind() }
+                            else finishRaw(ts)
+                        }
+                    }
+                    override fun onImageSaved(res: ImageCapture.OutputFileResults) { publishSaved(res.savedUri); oneDone(true) }
+                    override fun onError(e: ImageCaptureException) { oneDone(false) }
+                })
+            } catch (e: Exception) { say("فشل التقاط RAW"); rawBusy = false; ui.post { shutter.alpha = 1f }; bind() }
+        }, 1200)
+    }
+
+    private fun finishRaw(ts: Long) {
+        worker2.execute {
+            try {
+                saveText("RAWPROBE_$ts.txt", buildRawReport())
+                say("اتحفظت صورة RAW وJPEG في Pictures/Adel وتقرير في Download/Adel — ابعت التلاتة لنا")
+            } catch (t: Throwable) { say("اتحفظت الصور لكن التقرير النصي فشل — ابعت الصورتين") }
+            ui.postDelayed({ say(null) }, 6000)
+            rawBusy = false; ui.post { shutter.alpha = 1f }; bind()
+        }
+    }
+
+    private fun saveText(name: String, text: String) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val v = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name); put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Adel"); put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw IllegalStateException("no uri")
+            contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        } else {
+            val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Adel").apply { mkdirs() }
+            java.io.File(dir, name).writeText(text)
+        }
+    }
+
+    private fun dumpVal(v: Any?): String = when (v) {
+        null -> "null"
+        is FloatArray -> v.take(40).joinToString(" ") + if (v.size > 40) " …(${v.size})" else ""
+        is IntArray -> v.take(40).joinToString(" ") + if (v.size > 40) " …(${v.size})" else ""
+        is LongArray -> v.take(40).joinToString(" ") + if (v.size > 40) " …(${v.size})" else ""
+        is DoubleArray -> v.take(40).joinToString(" ") + if (v.size > 40) " …(${v.size})" else ""
+        is Array<*> -> v.take(40).joinToString(" ") + if (v.size > 40) " …(${v.size})" else ""
+        else -> v.toString()
+    }
+
+    private fun buildRawReport(): String {
+        val staticPairs = ArrayList<Pair<String, String>>()
+        fun stat(label: String, v: Any?) { staticPairs.add(label to dumpVal(v)) }
+        try {
+            val mgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = mgr.cameraIdList.firstOrNull { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK } ?: "0"
+            val c = mgr.getCameraCharacteristics(id)
+            stat("camera_id", id)
+            stat("SENSOR_INFO_PIXEL_ARRAY_SIZE", c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE))
+            stat("SENSOR_INFO_ACTIVE_ARRAY_SIZE", c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE))
+            stat("SENSOR_INFO_PHYSICAL_SIZE", c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE))
+            stat("SENSOR_INFO_COLOR_FILTER_ARRANGEMENT", c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT))
+            stat("SENSOR_BLACK_LEVEL_PATTERN", c.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN))
+            stat("SENSOR_REFERENCE_ILLUMINANT1", c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1))
+            stat("SENSOR_COLOR_TRANSFORM1", c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
+            stat("SENSOR_COLOR_TRANSFORM2", c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))
+            stat("SENSOR_FORWARD_MATRIX1", c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
+            stat("SENSOR_FORWARD_MATRIX2", c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
+            stat("SENSOR_INFO_SENSITIVITY_RANGE", c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE))
+            stat("SENSOR_MAX_ANALOG_SENSITIVITY", c.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY))
+            stat("LENS_INFO_AVAILABLE_FOCAL_LENGTHS", c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS))
+            stat("LENS_INFO_AVAILABLE_APERTURES", c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES))
+            if (Build.VERSION.SDK_INT >= 28) {
+                stat("SENSOR_CALIBRATION_TRANSFORM1", c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))
+                stat("SENSOR_CALIBRATION_TRANSFORM2", c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2))
+                stat("LENS_INTRINSIC_CALIBRATION", c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION))
+            }
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            stat("RAW_SENSOR sizes", rawSizes?.joinToString("، ") { "${it.width}x${it.height}" })
+            val biggest = rawSizes?.maxByOrNull { it.width.toLong() * it.height }
+            if (biggest != null) stat("RAW_SENSOR min frame dur ns", map?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, biggest))
+        } catch (e: Throwable) { staticPairs.add("static_error" to e.javaClass.simpleName) }
+        val capturePairs = ArrayList<Pair<String, String>>()
+        val r = lastRawResult
+        if (r == null) capturePairs.add("warning" to "no TotalCaptureResult recorded")
+        else try { for (k in r.keys) capturePairs.add(k.name to try { dumpVal(r.get(k)) } catch (e: Throwable) { "err" }) } catch (e: Throwable) { capturePairs.add("capture_error" to e.javaClass.simpleName) }
+        return RawDump.format(
+            "RAW probe — تطبيق عادل 0.5.1\nالجهاز: ${Build.MANUFACTURER} ${Build.MODEL} — أندرويد ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) — CameraX ${BuildConfig.CAMERAX_VERSION}",
+            listOf("static characteristics" to staticPairs, "last capture result (all keys)" to capturePairs))
     }
 
     private fun newUri(tag: String): android.net.Uri? {

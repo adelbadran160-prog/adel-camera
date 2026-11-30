@@ -226,3 +226,19 @@ class PipelineTest {
         }
     }
 }
+
+class RawDumpTest {
+    @Test fun rawDumpFormatsSortedAndTruncated() {
+        val longVal = "x".repeat(500)
+        val out = RawDump.format("title line", listOf(
+            "secB" to listOf("k2" to "v2", "k1" to longVal),
+            "secEmpty" to emptyList()))
+        val lines = out.lines()
+        assertEquals("title line", lines[0])
+        assertTrue(out.contains("[secB]") && out.contains("[secEmpty]"))
+        val i1 = lines.indexOfFirst { it.startsWith("k1 = ") }; val i2 = lines.indexOfFirst { it.startsWith("k2 = ") }
+        assertTrue("sorted", i1 in 1 until i2)
+        assertTrue("truncated", lines[i1].length < 280 && lines[i1].endsWith("chars)"))
+        assertEquals("k2 = v2", lines[i2])
+    }
+}
